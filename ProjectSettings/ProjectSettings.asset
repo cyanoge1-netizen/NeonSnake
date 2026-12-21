@@ -1,0 +1,24 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!129 &1
+PlayerSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 26
+  companyName: AGYStudio
+  productName: NeonSnake
+  cloudProjectId: 
+  projectName: NeonSnake
+  organizationId: 
+  defaultScreenOrientation: 1
+  bundleVersion: 0.1.0
+  AndroidBundleVersionCode: 1
+  AndroidMinSdkVersion: 26
+  AndroidTargetSdkVersion: 0
+  AndroidPreferredInstallLocation: 1
+  AndroidTargetArchitectures: 2
+  activeInputHandler: 2
+  scriptingBackend:
+    Android: 1
+  applicationIdentifier:
+    Android: com.agystudio.neonsnake
+    Standalone: com.agystudio.neonsnake

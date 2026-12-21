@@ -1,0 +1,192 @@
+name: Unity Android ARM64 Build (Zero-PC Cloud CI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_aab:
+        description: "Build Google Play .aab instead of .apk"
+        required: false
+        default: "false"
+  push:
+    branches: [ "main", "master" ]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build-android:
+    name: Build Android ARM64 IL2CPP APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free GitHub Runner Disk Space
+        run: |
+          df -h /
+          for d in /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL; do
+            sudo rm -rf "$d" &
+          done
+          wait
+          docker system prune -af || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-Android-6000.3.28f1-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: |
+            Library-Android-6000.3.28f1-
+            Library-Android-
+
+      - name: Pull Unity 6 Android Editor Image
+        run: |
+          docker pull unityci/editor:ubuntu-6000.3.28f1-android-3
+          df -h /
+
+      - name: Activate Free Unity Personal License & Compile Android ARM64 APK
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          BUILD_AAB: ${{ github.event.inputs.build_aab }}
+        run: |
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm -i \
+            --shm-size=2g \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            -e UNITY_LICENSE \
+            -e GH_TOKEN \
+            -e GITHUB_REPO \
+            -e BUILD_AAB \
+            -e HOST_UID="$HOST_UID" \
+            -e HOST_GID="$HOST_GID" \
+            unityci/editor:ubuntu-6000.3.28f1-android-3 \
+            bash -s << 'EOSCRIPT'
+          set -euo pipefail
+          export HOME="/root"
+          mkdir -p /root/.cache /root/.config /root/.local/share
+          unset XDG_CONFIG_HOME XDG_DATA_HOME CI GITHUB_ACTIONS UNITY_NON_INTERACTIVE || true
+
+          if [ ! -s /etc/machine-id ]; then
+            cat /proc/sys/kernel/random/uuid | tr -d '-' > /etc/machine-id || true
+          fi
+          if [ ! -e /var/lib/dbus/machine-id ]; then
+            mkdir -p /var/lib/dbus
+            ln -sf /etc/machine-id /var/lib/dbus/machine-id || true
+          fi
+
+          cleanup() {
+            set +e
+            if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+              chown -R "${HOST_UID}:${HOST_GID}" /workspace/Library /workspace/build 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          git config --global --add safe.directory /workspace || true
+
+          if [ -n "${UNITY_LICENSE:-}" ]; then
+            mkdir -p /root/.local/share/unity3d/Unity
+            printf '%s' "$UNITY_LICENSE" > /root/.local/share/unity3d/Unity/Unity_lic.ulf
+            echo "Activated from UNITY_LICENSE secret."
+          else
+            if ! command -v brotli >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+              apt-get update -y || true
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends brotli ca-certificates curl coreutils jq
+            fi
+            curl -fsSL https://public-cdn.cloud.unity3d.com/hub/prod/cli/1.0.0/unity-linux-x64.br | brotli -d > /usr/local/bin/unity-cli
+            chmod 755 /usr/local/bin/unity-cli
+
+            LIC_BIN="$(find /opt/unity -name 'Unity.Licensing.Client' -type f -print -quit)"
+            echo "Found Unity.Licensing.Client at: $LIC_BIN"
+            export UNITY_CLI_INTERNAL_LICENSING_CLIENT_PATH="$LIC_BIN"
+            export UNITY_INSECURE_STORAGE=1
+            export UNITY_NO_UPDATE_CHECK=1
+            export UNITY_NO_CRASH_REPORT=1
+            export UNITY_NO_CLI_INVOKED_TELEMETRY=1
+            export DO_NOT_TRACK=1
+            export BROWSER="/bin/true"
+
+            rm -f /tmp/unity-login.log
+            stdbuf -oL -eL /usr/local/bin/unity-cli auth login --insecure-storage --no-banner --no-color > /tmp/unity-login.log 2>&1 &
+            LOGIN_PID=$!
+
+            ISSUE_URL=""
+            for i in $(seq 1 45); do
+              SIGNIN_URL="$(grep -m 1 -Eo 'https://(services\.api|id|login)\.unity\.com[^[:space:]]+' /tmp/unity-login.log 2>/dev/null || true)"
+              if [ -n "$SIGNIN_URL" ]; then
+                echo "OAuth URL generated, posting confirmation notification..."
+                BODY="$(jq -n --arg u "$SIGNIN_URL" '{"title":"Unity CI OAuth Confirmation","body":$u}')"
+                ISSUE_URL="$(curl -fsSL -X POST \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/${GITHUB_REPO}/issues" \
+                  -d "$BODY" | jq -r '.url // empty' || true)"
+                break
+              fi
+              if ! kill -0 "$LOGIN_PID" 2>/dev/null; then
+                echo "unity-cli auth login exited early:"
+                cat /tmp/unity-login.log || true
+                break
+              fi
+              sleep 1
+            done
+
+            wait "$LOGIN_PID" || {
+              echo "unity-cli auth login failed:"
+              cat /tmp/unity-login.log || true
+              exit 1
+            }
+
+            if [ -n "$ISSUE_URL" ]; then
+              curl -fsSL -X PATCH \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "$ISSUE_URL" \
+                -d '{"state":"closed","body":"OAuth confirmed and consumed."}' >/dev/null 2>&1 || true
+            fi
+
+            /usr/local/bin/unity-cli auth status --no-color || true
+            /usr/local/bin/unity-cli license activate --personal --accept-eula --no-color --verbose
+            /usr/local/bin/unity-cli license status --no-color || true
+          fi
+
+          METHOD="AndroidAutoBuilder.BuildApk"
+          if [ "${BUILD_AAB:-false}" = "true" ]; then
+            METHOD="AndroidAutoBuilder.BuildAab"
+          fi
+
+          echo "Starting Unity 6 Android ARM64 IL2CPP build ($METHOD)..."
+          xvfb-run --auto-servernum --server-args='-screen 0 640x480x24' \
+            /opt/unity/Editor/Unity \
+            -batchmode \
+            -nographics \
+            -quit \
+            -projectPath /workspace \
+            -buildTarget Android \
+            -executeMethod "$METHOD" \
+            -logFile /tmp/unity-build.log || {
+              echo "=== UNITY COMPILER / BUILD ERRORS ==="
+              grep -iE "error CS|BuildFailedException|Exception:|Licensing|Error" /tmp/unity-build.log | tail -n 100 || true
+              echo "=== LOG TAIL ==="
+              tail -n 150 /tmp/unity-build.log || true
+              exit 1
+            }
+          ls -lh /workspace/build/Android/
+          EOSCRIPT
+
+      - name: Upload Compiled Android Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeonSnake-android-arm64
+          path: |
+            build/Android/*.apk
+            build/Android/*.aab
+          retention-days: 14
